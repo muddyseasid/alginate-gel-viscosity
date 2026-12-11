@@ -1,0 +1,36 @@
+{
+  "ingest": {
+    "num_shards": 4,
+    "min_ph": 5.5,
+    "max_ph": 14.0,
+    "min_ca_mmol_l": 0.0,
+    "min_shear_rate_s1": 0.0,
+    "min_temp_c": 0.0,
+    "max_temp_c": 110.0
+  },
+  "rheology_norm": {
+    "trim_ratio": 0.1,
+    "min_variance_eps": "1e-18",
+    "quantize_digits": 10
+  },
+  "shard_fold": {
+    "radix_buckets": 16,
+    "decimal_prec": 28,
+    "output_quantize": "1e-12"
+  },
+  "grad_accum": {
+    "base_lr": "0.08",
+    "l2_lambda": "0.015",
+    "max_grad_norm": "5.0",
+    "thermal_damping": "0.05"
+  },
+  "syneresis_gate": {
+    "quarantine_z_threshold": 3.5,
+    "drift_tolerance": 0.45,
+    "temperature_scale": 1.0
+  },
+  "ledger": {
+    "db_path": ":memory:",
+    "mirror_path": null
+  }
+}

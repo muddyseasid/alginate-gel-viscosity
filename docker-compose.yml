@@ -1,0 +1,13 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18585:8000"
+    environment:
+      PYTHONPATH: /app/src
+      PYTHONUNBUFFERED: "1"
+      ALGINATE_DB_PATH: /tmp/alginate_ledger.sqlite3
+      ALGINATE_MIRROR_PATH: /tmp/alginate_mirror.json
+    restart: unless-stopped
