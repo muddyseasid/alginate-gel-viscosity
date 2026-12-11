@@ -26,7 +26,15 @@ Run the CLI demonstration, bounded-memory benchmark, and fault-replay verificati
 PYTHONPATH=src python3 -m alginate_gel_viscosity demo --count 40 --seed 1516
 PYTHONPATH=src python3 -m alginate_gel_viscosity bench --items 400 --batches 20
 PYTHONPATH=src python3 -m alginate_gel_viscosity fault-replay
+PYTHONPATH=src python3 -m alginate_gel_viscosity night-replay --scale-vats 1000
+PYTHONPATH=src python3 -m alginate_gel_viscosity scale --vats 1000
 ```
+
+The `night-replay` scenario reproduces the night-shift restart incident end to end:
+out-of-order concurrent shards of a low-calcium charge, a real WAL-file reopen
+("restart"), empty-vat placeholder isolation, late-reading rejection, idempotent
+replay, calcium-aware per-vat grouping, and the 1000-vat latency/memory budget gate.
+Every commit receipt carries a `batch_plan` with the grouping decision and its basis.
 
 Start the local HTTP quality-control server directly:
 
@@ -36,15 +44,16 @@ PYTHONPATH=src python3 -m alginate_gel_viscosity serve --host 127.0.0.1 --port 8
 
 ## Domain Architecture & Modules
 
-The codebase is organized into seven isolated subpackages under `src/alginate_gel_viscosity/` following a strict acyclic dependency graph:
+The codebase is organized into eight isolated subpackages under `src/alginate_gel_viscosity/` following a strict acyclic dependency graph:
 
 - `kelp_vat_ingest`: Validates alkaline kelp digestion (`Na2CO3` pH, `Ca2+` crosslink mmol/L, shear rate `s^-1`, vat temperature `°C`, viscosity `cP`), isolates rinse/wash-water padding slots and non-finite sentinels, enforces causal digestion-lot cutoffs, and assigns deterministic `(vat_line, kelp_lot, sample_seq)` shard keys.
 - `gel_rheology_norm`: Applies trimmed-anchor shift-invariant scaling in high-precision `Decimal` arithmetic to protect against high-offset sensor cancellation, constant-channel division by zero, and empty vat batches.
 - `calcify_shard_fold`: Performs radix-bucketed pairwise `Decimal(prec=28)` reduction over canonical keys so single-item, micro-batch, full-batch, shuffled, sharded, and padded runs yield bit-identical sufficient statistics and exact late-vat retraction deltas.
 - `polymer_grad_accum`: Accumulates micro-batch gel viscosity regression gradients with norm clipping, thermal damping schedule, L2-proximal weight updates, generation fencing, and full staged-gradient wiping on rollback.
 - `syneresis_gate`: Scores cross-batch gel water-bleed drift, computes overflow/underflow-safe shifted softmax weights across healthy vats, quarantines degraded outlier vats, and enforces recipe-generation fencing.
-- `alginate_wal_ledger`: Persists generation checkpoints, idempotent lot receipts, and late-vat retractions in SQLite WAL mode with `BEGIN IMMEDIATE` optimistic generation locks and an optional atomic JSON mirror.
+- `alginate_wal_ledger`: Persists generation checkpoints, idempotent lot receipts, late-vat retractions, and durable shard-group state in SQLite WAL mode with `BEGIN IMMEDIATE` optimistic generation locks and an optional atomic JSON mirror.
 - `gel_parity_suite`: Orchestrates six-mode numerical parity checks, end-to-end fault replay, and `tracemalloc` bounded-memory benchmarking.
+- `batch_coordinator`: Decides reactor-shard grouping (`auto` calcium-regime aware affinity vs. same-calcium-cohort coalescing vs. explicit/per-request groups), persists shard groups for restart convergence, serializes concurrent commits, and emits the `batch_plan` rationale in every receipt. The `alginate_gel_viscosity.batching` facade re-exports its public API.
 
 Top-level entrypoints: `pipeline.py` (orchestration), `http_api.py` (`ThreadingHTTPServer` + socket-free dispatcher), `cli.py`, and `__main__.py`.
 
@@ -56,9 +65,12 @@ Runtime defaults live in `config/defaults.json` and can be overridden via CLI fl
 | --- | --- | --- |
 | `GET` | `/healthz` | Liveness probe, active ledger generation, and SQLite journal mode |
 | `GET` | `/routes` | JSON catalog of supported endpoints |
-| `POST` | `/api/v1/vats/commit` | Commit a micro-batch of reactor readings with idempotency and generation locking |
-| `GET` | `/api/v1/vats/state` | Inspect active generation, regression weights, fold checksum, and recent receipts |
-| `POST` | `/api/v1/vats/rollback` | Roll back to a prior generation and atomically fence downstream modules |
+| `POST` | `/api/v1/vats/commit` | Commit a micro-batch of reactor readings with idempotency and generation locking; optional shard-group fields (`group_key`, `shard_index`/`shard_count`, `group_complete`, `strategy`) route through the durable coordinator, and every receipt includes `batch_plan` with the grouping basis |
+| `POST` | `/api/v1/vats/batch-plan` | Dry-run the deterministic grouping policy and return the `BatchPlan`/rationale without persisting |
+| `GET` | `/api/v1/vats/groups` | List durable shard coordination groups and flush status |
+| `POST` | `/api/v1/vats/groups/flush` | Flush one accumulated shard group through the canonical whole-charge chain |
+| `GET` | `/api/v1/vats/state` | Inspect active generation, regression weights, fold checksum, coordination groups, and recent receipts |
+| `POST` | `/api/v1/vats/rollback` | Roll back to a prior generation and atomically fence downstream modules and coordinator groups |
 | `POST` | `/api/v1/vats/parity` | Run six-mode bit-identical parity verification on submitted or synthetic telemetry |
 
 ## Phase-2 Evolution Hooks

@@ -43,6 +43,28 @@ def _build_parser() -> argparse.ArgumentParser:
     replay_p.add_argument("--db-path", default=":memory:", help="SQLite ledger path")
     replay_p.add_argument("--mirror-path", default=None, help="Optional JSON mirror path")
 
+    night_p = sub.add_parser(
+        "night-replay",
+        help="Verify night-shift restart shard coordination, calcium batching, and 1000-vat budgets",
+    )
+    night_p.add_argument("--db-path", default=None, help="SQLite ledger path (default: temp file)")
+    night_p.add_argument("--scale-vats", type=int, default=1000, help="Full-load vat count for the scale check")
+    night_p.add_argument("--no-scale", action="store_true", help="Skip the thousand-vat scale check")
+
+    batch_p = sub.add_parser(
+        "batch",
+        help="Run the shard batching/restart/rationale scenario (alias of night-replay)",
+    )
+    batch_p.add_argument("--db-path", default=None, help="SQLite ledger path (default: temp file)")
+    batch_p.add_argument("--scale-vats", type=int, default=1000, help="Full-load vat count for the scale check")
+    batch_p.add_argument("--no-scale", action="store_true", help="Skip the thousand-vat scale check")
+
+    scale_p = sub.add_parser("scale", help="Run the 1000-vat full-load latency/memory budget check")
+    scale_p.add_argument("--vats", type=int, default=1000, help="Number of reactor vats")
+    scale_p.add_argument("--samples-per-vat", type=int, default=4, help="Samples per vat")
+    scale_p.add_argument("--seed", type=int, default=20261211, help="Deterministic RNG seed")
+    scale_p.add_argument("--db-path", default=None, help="SQLite ledger path (default: temp file)")
+
     serve_p = sub.add_parser("serve", help="Start HTTP quality-control service")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind host")
     serve_p.add_argument("--port", type=int, default=8000, help="Bind port")
@@ -129,6 +151,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
         return 0 if report.passed else 1
 
+    if args.command in ("night-replay", "batch"):
+        from alginate_gel_viscosity.batch_coordinator.scenarios import run_night_shift_replay
+
+        report = run_night_shift_replay(
+            db_path=args.db_path,
+            scale_vats=args.scale_vats,
+            run_scale=not args.no_scale,
+        )
+        print(json.dumps(report, indent=2, sort_keys=True, default=str))
+        return 0 if report["passed"] else 1
+
+    if args.command == "scale":
+        from alginate_gel_viscosity.batch_coordinator.service import run_thousand_vat_load
+
+        report = run_thousand_vat_load(
+            vats=args.vats,
+            samples_per_vat=args.samples_per_vat,
+            seed=args.seed,
+            db_path=args.db_path,
+        )
+        print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+        return 0 if report.within_limits else 1
+
     if args.command == "serve":
         base = load_default_config()
         cfg = PipelineConfig(
@@ -138,6 +183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             grad_accum=base.grad_accum,
             syneresis_gate=base.syneresis_gate,
             ledger=LedgerConfig(db_path=args.db_path, mirror_path=args.mirror_path),
+            batch_coordination=base.batch_coordination,
         )
         pipeline = AlginateViscosityPipeline(cfg)
         server = create_http_server(args.host, args.port, pipeline)

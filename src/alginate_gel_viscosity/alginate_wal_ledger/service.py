@@ -11,7 +11,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 from alginate_gel_viscosity.alginate_wal_ledger.contracts import (
     BatchKeyConflictError,
@@ -39,6 +39,24 @@ _SCHEMA_SQL = (
     "retraction_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_key TEXT NOT NULL, "
     "kelp_lot TEXT NOT NULL, retracted_at_gen INTEGER NOT NULL, delta_checksum TEXT NOT NULL, "
     "reason TEXT NOT NULL, created_at REAL NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS coord_submissions ("
+    "batch_key TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, raw_readings_json TEXT NOT NULL, "
+    "cutoff_ts REAL, plan_json TEXT NOT NULL, received_at REAL NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS coord_groups ("
+    "group_key TEXT PRIMARY KEY, strategy TEXT NOT NULL, status TEXT NOT NULL, "
+    "group_scope TEXT NOT NULL, vat_lines_json TEXT NOT NULL, kelp_lots_json TEXT NOT NULL, "
+    "ca_band TEXT NOT NULL, ca_min REAL, ca_max REAL, cutoff_ts REAL, seen_indices_json TEXT NOT NULL, "
+    "received_shards INTEGER NOT NULL DEFAULT 0, accepted_samples INTEGER NOT NULL DEFAULT 0, "
+    "expected_shards INTEGER, plan_json TEXT NOT NULL, flush_batch_key TEXT, flush_generation INTEGER, "
+    "created_at REAL NOT NULL, updated_at REAL NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS coord_group_shards ("
+    "group_key TEXT NOT NULL, batch_key TEXT NOT NULL, shard_index INTEGER, shard_count INTEGER, "
+    "group_complete INTEGER NOT NULL DEFAULT 0, accepted_samples INTEGER NOT NULL DEFAULT 0, "
+    "readings_json TEXT, attached_at REAL NOT NULL, PRIMARY KEY (group_key, batch_key));"
+    "CREATE INDEX IF NOT EXISTS idx_coord_group_shards_group ON coord_group_shards(group_key);"
+    "CREATE TABLE IF NOT EXISTS coord_committed_keys ("
+    "canonical_key TEXT PRIMARY KEY, group_key TEXT NOT NULL, generation INTEGER NOT NULL, "
+    "committed_at REAL NOT NULL);"
 )
 
 
@@ -65,7 +83,15 @@ class AlginateWalLedger:
         cur.execute("PRAGMA synchronous=NORMAL")
         cur.execute("PRAGMA foreign_keys=ON")
         cur.executescript(_SCHEMA_SQL)
+        self._migrate_coord_columns(cur)
         self._journal_mode = str(row[0]).lower() if row else "unknown"
+
+    @staticmethod
+    def _migrate_coord_columns(cur: sqlite3.Cursor) -> None:
+        """Add columns introduced after the initial snapshot to older WAL files."""
+        cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(coord_group_shards)").fetchall()}
+        if cols and "readings_json" not in cols:
+            cur.execute("ALTER TABLE coord_group_shards ADD COLUMN readings_json TEXT")
 
     @property
     def journal_mode(self) -> str:
@@ -289,3 +315,252 @@ class AlginateWalLedger:
                 )
                 for r in rows
             ]
+
+    # ------------------------------------------------------------------
+    # Batch-coordination (shard group) persistence
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_json(raw: Any, default: Any) -> Any:
+        if raw is None:
+            return default
+        if isinstance(raw, (list, dict)):
+            return raw
+        return json.loads(raw)
+
+    def coord_get_submission(self, batch_key: str) -> dict[str, Any] | None:
+        """Fetch a persisted shard submission envelope by its commit batch_key."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM coord_submissions WHERE batch_key = ?", (batch_key,)
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "batch_key": str(row["batch_key"]),
+            "payload_hash": str(row["payload_hash"]),
+            "raw_readings_json": str(row["raw_readings_json"]),
+            "cutoff_ts": row["cutoff_ts"],
+            "plan_json": str(row["plan_json"]),
+            "received_at": float(row["received_at"]),
+        }
+
+    def coord_get_group(self, group_key: str) -> dict[str, Any] | None:
+        """Fetch a coordination group with decoded JSON fields."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM coord_groups WHERE group_key = ?", (group_key,)
+            ).fetchone()
+        return self._coord_group_row(row) if row is not None else None
+
+    def coord_list_groups(self, status: str | None = None) -> list[dict[str, Any]]:
+        """List coordination groups ordered by creation (optionally filtered by status)."""
+        with self._lock:
+            if status is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM coord_groups ORDER BY created_at ASC, group_key ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM coord_groups WHERE status = ? "
+                    "ORDER BY created_at ASC, group_key ASC",
+                    (status,),
+                ).fetchall()
+        return [self._coord_group_row(r) for r in rows]
+
+    def _coord_group_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "group_key": str(row["group_key"]),
+            "strategy": str(row["strategy"]),
+            "status": str(row["status"]),
+            "group_scope": str(row["group_scope"]),
+            "vat_lines": self._parse_json(row["vat_lines_json"], []),
+            "kelp_lots": self._parse_json(row["kelp_lots_json"], []),
+            "ca_band": str(row["ca_band"]),
+            "ca_min": None if row["ca_min"] is None else float(row["ca_min"]),
+            "ca_max": None if row["ca_max"] is None else float(row["ca_max"]),
+            "cutoff_ts": None if row["cutoff_ts"] is None else float(row["cutoff_ts"]),
+            "seen_indices": self._parse_json(row["seen_indices_json"], []),
+            "received_shards": int(row["received_shards"]),
+            "accepted_samples": int(row["accepted_samples"]),
+            "expected_shards": None if row["expected_shards"] is None else int(row["expected_shards"]),
+            "plan_json": str(row["plan_json"]),
+            "flush_batch_key": row["flush_batch_key"],
+            "flush_generation": None if row["flush_generation"] is None else int(row["flush_generation"]),
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def coord_groups_for_submission(self, batch_key: str) -> list[dict[str, Any]]:
+        """Return all coordination groups attached to one shard submission."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT g.* FROM coord_groups g "
+                "JOIN coord_group_shards s ON s.group_key = g.group_key "
+                "WHERE s.batch_key = ? ORDER BY g.created_at ASC, g.group_key ASC",
+                (batch_key,),
+            ).fetchall()
+        return [self._coord_group_row(r) for r in rows]
+
+    def coord_group_submissions(self, group_key: str) -> list[dict[str, Any]]:
+        """Return all shard submission rows attached to a group in arrival order."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT s.batch_key AS batch_key, s.payload_hash AS payload_hash, "
+                "s.raw_readings_json AS raw_readings_json, s.cutoff_ts AS cutoff_ts, "
+                "s.plan_json AS plan_json, s.received_at AS received_at, "
+                "g.shard_index AS shard_index, g.shard_count AS shard_count, "
+                "g.group_complete AS group_complete, g.accepted_samples AS attachment_samples, "
+                "g.readings_json AS group_readings_json "
+                "FROM coord_group_shards g JOIN coord_submissions s ON s.batch_key = g.batch_key "
+                "WHERE g.group_key = ? ORDER BY g.attached_at ASC, g.batch_key ASC",
+                (group_key,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def coord_persist_submission(
+        self,
+        *,
+        batch_key: str,
+        payload_hash: str,
+        readings_json: str,
+        plan_json: str,
+        cutoff_ts: float | None,
+        attachments: list[dict[str, Any]],
+        now: float | None = None,
+    ) -> str:
+        """Atomically store one shard submission and attach it to its decided groups.
+
+        Returns ``"new"`` for a fresh submission or ``"replay"`` when the batch_key
+        already exists with the same payload hash. A mismatched hash raises
+        :class:`BatchKeyConflictError`.
+        """
+        ts = time.time() if now is None else float(now)
+        with self._tx() as cur:
+            existing = cur.execute(
+                "SELECT payload_hash FROM coord_submissions WHERE batch_key = ?", (batch_key,)
+            ).fetchone()
+            if existing is not None:
+                if str(existing["payload_hash"]) != payload_hash:
+                    raise BatchKeyConflictError(
+                        f"batch_key {batch_key!r} already stored with a different payload digest"
+                    )
+                return "replay"
+
+            cur.execute(
+                "INSERT INTO coord_submissions (batch_key, payload_hash, raw_readings_json, "
+                "cutoff_ts, plan_json, received_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (batch_key, payload_hash, readings_json, cutoff_ts, plan_json, ts),
+            )
+
+            for att in attachments:
+                gk = str(att["group_key"])
+                grown = cur.execute(
+                    "SELECT group_key FROM coord_groups WHERE group_key = ?", (gk,)
+                ).fetchone()
+                seen_indices = list(att.get("seen_indices", []))
+                if grown is None:
+                    cur.execute(
+                        "INSERT INTO coord_groups (group_key, strategy, status, group_scope, "
+                        "vat_lines_json, kelp_lots_json, ca_band, ca_min, ca_max, cutoff_ts, "
+                        "seen_indices_json, received_shards, accepted_samples, expected_shards, "
+                        "plan_json, created_at, updated_at) "
+                        "VALUES (?, ?, 'ACCUMULATING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            gk, str(att.get("strategy", "auto")), str(att.get("scope", "vat_lot")),
+                            _dumps(list(att.get("vat_lines", []))),
+                            _dumps(list(att.get("kelp_lots", []))),
+                            str(att.get("ca_band", "unknown")),
+                            att.get("ca_min"), att.get("ca_max"), att.get("cutoff_ts"),
+                            _dumps(seen_indices),
+                            int(att.get("received_shards", 1)),
+                            int(att.get("accepted_samples", 0)),
+                            att.get("expected_shards"),
+                            str(att.get("group_plan_json", plan_json)), ts, ts,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE coord_groups SET strategy = ?, group_scope = ?, vat_lines_json = ?, "
+                        "kelp_lots_json = ?, ca_band = ?, ca_min = ?, ca_max = ?, cutoff_ts = ?, "
+                        "seen_indices_json = ?, received_shards = ?, accepted_samples = ?, "
+                        "expected_shards = ?, plan_json = ?, updated_at = ? WHERE group_key = ?",
+                        (
+                            str(att.get("strategy", "auto")), str(att.get("scope", "vat_lot")),
+                            _dumps(list(att.get("vat_lines", []))),
+                            _dumps(list(att.get("kelp_lots", []))),
+                            str(att.get("ca_band", "unknown")),
+                            att.get("ca_min"), att.get("ca_max"), att.get("cutoff_ts"),
+                            _dumps(seen_indices),
+                            int(att.get("received_shards", 1)),
+                            int(att.get("accepted_samples", 0)),
+                            att.get("expected_shards"),
+                            str(att.get("group_plan_json", plan_json)), ts, gk,
+                        ),
+                    )
+                cur.execute(
+                    "INSERT OR REPLACE INTO coord_group_shards (group_key, batch_key, shard_index, "
+                    "shard_count, group_complete, accepted_samples, readings_json, attached_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        gk, batch_key,
+                        att.get("shard_index"), att.get("shard_count"),
+                        1 if att.get("group_complete") else 0,
+                        int(att.get("attachment_samples", att.get("accepted_samples", 0))),
+                        att.get("readings_json"),
+                        ts,
+                    ),
+                )
+        return "new"
+
+    def coord_finalize_group_flush(
+        self,
+        group_key: str,
+        flush_batch_key: str,
+        generation: int,
+        committed_keys: Sequence[str],
+        now: float | None = None,
+    ) -> None:
+        """Mark a group flushed and record its canonical keys as committed."""
+        ts = time.time() if now is None else float(now)
+        with self._tx() as cur:
+            cur.execute(
+                "UPDATE coord_groups SET status = 'FLUSHED', flush_batch_key = ?, "
+                "flush_generation = ?, updated_at = ? WHERE group_key = ?",
+                (flush_batch_key, int(generation), ts, group_key),
+            )
+            cur.executemany(
+                "INSERT OR IGNORE INTO coord_committed_keys (canonical_key, group_key, "
+                "generation, committed_at) VALUES (?, ?, ?, ?)",
+                [(str(key), group_key, int(generation), ts) for key in committed_keys],
+            )
+
+    def coord_committed_keys_present(self, keys: Sequence[str]) -> set[str]:
+        """Return the subset of canonical keys already booked by a coordinated flush."""
+        if not keys:
+            return set()
+        with self._lock:
+            found: set[str] = set()
+            for start in range(0, len(keys), 500):
+                chunk = [str(k) for k in keys[start : start + 500]]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT canonical_key FROM coord_committed_keys WHERE canonical_key IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                found.update(str(r["canonical_key"]) for r in rows)
+        return found
+
+    def coord_reset_for_rollback(self, target_generation: int, now: float | None = None) -> None:
+        """Reopen groups flushed after ``target_generation`` and forget their committed keys."""
+        ts = time.time() if now is None else float(now)
+        with self._tx() as cur:
+            cur.execute(
+                "UPDATE coord_groups SET status = 'ACCUMULATING', flush_batch_key = NULL, "
+                "flush_generation = NULL, updated_at = ? "
+                "WHERE flush_generation IS NOT NULL AND flush_generation > ?",
+                (ts, int(target_generation)),
+            )
+            cur.execute(
+                "DELETE FROM coord_committed_keys WHERE generation > ?", (int(target_generation),)
+            )

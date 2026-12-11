@@ -32,5 +32,17 @@
   "ledger": {
     "db_path": ":memory:",
     "mirror_path": null
+  },
+  "batch_coordination": {
+    "default_strategy": "auto",
+    "ca_low_max": 25.0,
+    "ca_high_min": 60.0,
+    "coalesce_max_samples": 256,
+    "flush_max_samples": 256,
+    "flush_max_shards": 32,
+    "idle_flush_seconds": 0.0,
+    "ca_guard": true,
+    "scale_memory_limit_kib": 16384.0,
+    "scale_p95_limit_ms": 100.0
   }
 }

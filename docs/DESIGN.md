@@ -21,7 +21,8 @@ All seven subpackages interact strictly through their public `__init__.py`, `con
   - `polymer_grad_accum` -> `calcify_shard_fold.contracts`
   - `syneresis_gate` -> `calcify_shard_fold.contracts`
 - **Layer 4**: `gel_parity_suite` -> Layer 0..3 subpackages
-- **Orchestration**: `pipeline.py` -> Layer 0..4 subpackages; `http_api.py` -> `pipeline.py`; `cli.py` -> `pipeline.py`, `http_api.py`, `gel_parity_suite`
+- **Layer 5**: `batch_coordinator` (pure `BatchPlanner` + WAL-backed `BatchCoordinator`) -> `kelp_vat_ingest.contracts`, `alginate_wal_ledger`; it never imports `pipeline` (the pipeline injects its services and the shared `canonical_commit` chain)
+- **Orchestration**: `pipeline.py` -> Layer 0..5 subpackages; `http_api.py` -> `pipeline.py`; `cli.py` -> `pipeline.py`, `http_api.py`, `gel_parity_suite`, `batch_coordinator.scenarios`
 
 ## Key Engineering Choices
 
@@ -40,6 +41,18 @@ Raw ADC strain-gauge offsets or cumulative thermal drift can shift readings to l
 ### Syneresis Drift Gate and WAL Persistence
 
 `syneresis_gate` evaluates per-vat water-bleed risk, isolates outlier vats using robust median/MAD and threshold rules, and weights healthy vats through shifted exponential normalization safe against extreme positive or negative logits. `alginate_wal_ledger` stores generation checkpoints, commit receipts, and retraction entries in SQLite WAL mode under `BEGIN IMMEDIATE` transactions, mirroring the active generation to disk via temporary-file `fsync` + atomic rename when configured.
+
+### Calcium-Aware Shard Batching and Restart Convergence
+
+The night-shift incident showed that splitting one whole reactor charge into concurrent, out-of-order commits (each applying its own optimizer step against a first-shard-fitted scaler) cannot reproduce whole-vat direct weights, and that pooling an empty placeholder or a high-calcium shard before a low-calcium vat distorts the latter's gate. `batch_coordinator` resolves this with a deterministic policy layer behind the unchanged commit endpoint:
+
+1. `BatchPlanner` classifies each validated sample's calcium band and proposes groups. `auto` uses canonical `(vat_line, kelp_lot)` affinity; divergent bands force per-vat splitting (calcium guard), while homogeneous small cohorts may coalesce for throughput. Every decision carries reason codes and Chinese rationale into the receipt's `batch_plan`.
+2. Shard envelopes and per-group scoped payloads are persisted in new WAL tables; readiness is quorum-based (shard indices/count, completion marker, sample/shard windows, explicit flush), so a completion marker arriving before its peers only waits.
+3. A ready group is flushed by calling the pipeline's shared `canonical_commit` over the union of its persisted shards — the identical code path as a one-shot direct commit — giving bit-identical weights by construction. A process-wide `RLock` serializes the read-compute-commit section; the ledger `BEGIN IMMEDIATE` fence remains the cross-process guarantee.
+4. On startup the coordinator rebuilds `ACCUMULATING` groups and reconciles crash-window flushes via the deterministic `coord-flush::<group_key>` receipt; rollback reopens groups past the target generation. Empty/filtered payloads never create a generation; sealed-group late keys and already-committed canonical keys are excluded.
+5. Gate folds use a per-vat-local scaler so cross-calcium normalization cannot false-quarantine a low-calcium vat, while the booked regression statistics keep the canonical group scaler.
+
+The 1000-vat load path streams one small group per vat through the same tables and commit chain; measured P95 latency is ~5 ms and `tracemalloc` peak is well under the repository's existing 16 MiB benchmark cap.
 
 ## Planned Phase-2 Extensions
 
